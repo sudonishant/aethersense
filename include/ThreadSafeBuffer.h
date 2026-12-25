@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <mutex>
 #include <vector>
 #include <queue>
@@ -31,9 +32,12 @@ public:
         return true;
     }
 
-    // Push a value onto the queue for historical processing (e.g. point cloud)
+    // Push a value onto the bounded ring/queue for historical processing (e.g. point cloud)
     void push_history(const T& value) {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_history.size() >= kMaxHistory) {
+            m_history.pop();
+        }
         m_history.push(value);
     }
 
@@ -61,5 +65,6 @@ private:
     std::mutex m_mutex;
     T m_latestValue{};
     bool m_hasValue = false;
+    static constexpr size_t kMaxHistory = 1024;
     std::queue<T> m_history;
 };

@@ -52,8 +52,37 @@ function saveHistoryDebounced() {
   }, 2000); // Batch writes every 2 seconds
 }
 
+function isAllowedWsOrigin(origin, req) {
+  if (!origin) return true;
+  const configured = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (configured.length > 0) return configured.includes(origin);
+  if (origin === 'https://aethersense.neeshant.in') return true;
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
+function isValidNode(node) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+  try {
+    return JSON.stringify(node).length <= 4096;
+  } catch {
+    return false;
+  }
+}
+
 // Client connection event router
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
+  if (!isAllowedWsOrigin(req.headers.origin, req)) {
+    ws.close(1008, 'Origin not allowed');
+    return;
+  }
   console.log('[Server] Browser client dashboard connected.');
   
   // Immediately stream all saved history to the connecting client
@@ -64,8 +93,9 @@ wss.on('connection', (ws) => {
 
   ws.on('message', (message) => {
     try {
+      if (String(message).length > 8192) return;
       const payload = JSON.parse(message);
-      if (payload.type === 'drop') {
+      if (payload.type === 'drop' && isValidNode(payload.node)) {
         // Enforce maximum history size limit (5000 nodes)
         if (scanHistory.length >= 5000) {
           scanHistory.shift();
@@ -194,9 +224,12 @@ function startCppProcess(binPath) {
   }
 }
 
+let simInterval = null;
+
 function startSimulatedStream() {
+  if (simInterval) return;
   let simTime = 0.0;
-  setInterval(() => {
+  simInterval = setInterval(() => {
     simTime += 0.1;
     
     // Generate a varying signal base with a simulated obstacle dip
