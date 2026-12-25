@@ -1,12 +1,50 @@
 const express = require('express');
 const http = require('http');
+const crypto = require('crypto');
 const WebSocket = require('ws');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
 const app = express();
-const PORT = process.env.PORT || 8080;
+const PORT = Number(process.env.PORT) || 8080;
+const HOST = process.env.HOST || '127.0.0.1';
+const WS_TOKEN = (process.env.AETHERSENSE_WS_TOKEN || '').trim();
+const IS_LOOPBACK_HOST = ['127.0.0.1', 'localhost', '::1'].includes(HOST.toLowerCase());
+
+if (!IS_LOOPBACK_HOST && !WS_TOKEN) {
+  console.error(
+    `[Security Error] Refusing to bind to non-loopback HOST="${HOST}" without AETHERSENSE_WS_TOKEN set.`
+  );
+  process.exit(1);
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isWsAuthorized(req) {
+  if (!WS_TOKEN) return true; // Loopback-only local mode
+  const authHeader = req.headers.authorization;
+  let provided = '';
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    provided = authHeader.slice(7).trim();
+  } else if (typeof req.headers['x-aethersense-token'] === 'string') {
+    provided = req.headers['x-aethersense-token'].trim();
+  } else {
+    try {
+      const parsed = new URL(req.url || '/', 'http://localhost');
+      provided = (parsed.searchParams.get('token') || '').trim();
+    } catch {
+      provided = '';
+    }
+  }
+  return timingSafeEqualStr(provided, WS_TOKEN);
+}
 
 // Serve static assets from public folder
 app.use(express.static(path.join(__dirname, 'public')));
@@ -70,6 +108,11 @@ function isAllowedWsOrigin(origin, req) {
 
 function isValidNode(node) {
   if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+  for (const field of ['x', 'y', 'z', 'rssi', 'lat', 'lon', 'lng']) {
+    if (field in node && (typeof node[field] !== 'number' || !Number.isFinite(node[field]))) {
+      return false;
+    }
+  }
   try {
     return JSON.stringify(node).length <= 4096;
   } catch {
@@ -83,16 +126,31 @@ wss.on('connection', (ws, req) => {
     ws.close(1008, 'Origin not allowed');
     return;
   }
+  if (!isWsAuthorized(req)) {
+    ws.close(1008, 'Unauthorized: valid AETHERSENSE_WS_TOKEN required');
+    return;
+  }
   console.log('[Server] Browser client dashboard connected.');
-  
-  // Immediately stream all saved history to the connecting client
+
+  // Immediately stream all saved history to the authorized connecting client
   ws.send(JSON.stringify({
     type: 'history',
     data: scanHistory
   }));
 
+  let windowStart = Date.now();
+  let msgCount = 0;
+
   ws.on('message', (message) => {
     try {
+      const now = Date.now();
+      if (now - windowStart >= 1000) {
+        windowStart = now;
+        msgCount = 0;
+      }
+      msgCount += 1;
+      if (msgCount > 20) return;
+
       if (String(message).length > 8192) return;
       const payload = JSON.parse(message);
       if (payload.type === 'drop' && isValidNode(payload.node)) {
@@ -116,7 +174,7 @@ wss.on('connection', (ws, req) => {
         // Clear history database
         scanHistory = [];
         fs.writeFileSync(historyFilePath, '[]');
-        
+
         // Sync clear map to other active clients
         wss.clients.forEach((client) => {
           if (client !== ws && client.readyState === WebSocket.OPEN) {
@@ -125,7 +183,7 @@ wss.on('connection', (ws, req) => {
             }));
           }
         });
-        console.log('[Server] Scan history database reset on disk.');
+        console.log(`[Server] Scan history database reset on disk (remote=${req.socket?.remoteAddress || 'unknown'}).`);
       }
     } catch (err) {
       console.error('[Server] Error handling WS client request:', err);
@@ -286,10 +344,10 @@ wss.on('error', (err) => {
   }
 });
 
-// Start Listening
-server.listen(PORT, () => {
+// Start Listening (loopback by default; non-loopback requires AETHERSENSE_WS_TOKEN)
+server.listen(PORT, HOST, () => {
   console.log(`==================================================`);
   console.log(`         AetherSense Web Portal Ready             `);
-  console.log(`  Server Local URL: http://localhost:${PORT}        `);
+  console.log(`  Server URL: http://${HOST}:${PORT} (auth=${WS_TOKEN ? 'token' : 'loopback-only'})`);
   console.log(`==================================================`);
 });
